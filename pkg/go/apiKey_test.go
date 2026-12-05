@@ -3,6 +3,7 @@ package servicejsonkeys_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -35,12 +36,20 @@ func TestAPIKeyVerifier(t *testing.T) {
 	t.Run("Success/RequestToken", func(t *testing.T) {
 		t.Parallel()
 
+		const scope = "narrative:plugin:publish"
+
+		now := time.Now().Unix()
+		claims := key.RequestClaims([]byte(body))
+		claims["iat"], claims["exp"], claims["scope"] = now, now+300, scope
+
 		request, err := verifier.VerifyRequestToken(t.Context(), &servicejsonkeys.VerifyRequestTokenRequest{
-			Token: key.Sign(t, servicejsonkeystest.TypRequestToken, key.RequestClaims([]byte(body))),
+			Token: key.Sign(t, servicejsonkeystest.TypRequestToken, claims),
 			Body:  strings.NewReader(body),
 		})
 		require.NoError(t, err)
-		require.Equal(t, &servicejsonkeys.APIKeyRequest{KeyID: key.ID, Body: []byte(body)}, request)
+		require.Equal(t, &servicejsonkeys.APIKeyRequest{
+			KeyID: key.ID, Purpose: purpose, Scope: scope, IssuedAt: time.Unix(now, 0), Body: []byte(body),
+		}, request)
 	})
 
 	t.Run("Success/Proof", func(t *testing.T) {

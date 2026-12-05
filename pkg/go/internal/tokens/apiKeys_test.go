@@ -120,4 +120,18 @@ func TestNewAPIKeys(t *testing.T) {
 		_, err := tokens.NewAPIKeys(tokensmocks.NewMockAPIKeySource(t), "")
 		require.ErrorIs(t, err, tokens.ErrPurposeRequired)
 	})
+
+	t.Run("Error/NoPurpose", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := tokens.NewAPIKeys(tokensmocks.NewMockAPIKeySource(t))
+		require.ErrorIs(t, err, tokens.ErrPurposeRequired)
+	})
+
+	t.Run("Error/OneEmptyPurpose", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := tokens.NewAPIKeys(tokensmocks.NewMockAPIKeySource(t), purpose, "")
+		require.ErrorIs(t, err, tokens.ErrPurposeRequired)
+	})
 }

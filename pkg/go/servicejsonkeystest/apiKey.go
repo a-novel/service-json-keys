@@ -65,7 +65,8 @@ func NewAPIKey(t *testing.T, purpose string) *APIKey {
 }
 
 // RequestClaims returns the claims of a request token signed now for body, which lives as long as
-// one may. A test changes them to build a token a verifier refuses.
+// one may. A test sets "scope" to the permission of the route the token calls, and changes the
+// claims to build a token a verifier refuses.
 func (key *APIKey) RequestClaims(body []byte) map[string]any {
 	now := time.Now()
 	digest := sha256.Sum256(body)
