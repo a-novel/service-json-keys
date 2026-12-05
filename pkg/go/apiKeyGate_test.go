@@ -10,10 +10,13 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/a-novel-kit/golib/httpf"
 
 	"github.com/a-novel/service-json-keys/v2/internal/config/configtest"
 	servicejsonkeys "github.com/a-novel/service-json-keys/v2/pkg/go"
@@ -218,6 +221,114 @@ func TestNewAPIKeyGate(t *testing.T) {
 				require.Equal(t, "Bearer", recorder.Header().Get("WWW-Authenticate"))
 				require.Equal(t, http.StatusText(http.StatusUnauthorized)+"\n", recorder.Body.String())
 			}
+		})
+	}
+}
+
+// handedByAPIKeyGate serves a request through a gate that knows key and admits a request without a
+// token, and returns the request the gate hands its handler. The request carries a token key signed
+// when signed is set, and the IP of its visitor either way.
+func handedByAPIKeyGate(t *testing.T, key *servicejsonkeystest.APIKey, signed bool) *http.Request {
+	t.Helper()
+
+	const body = `{"plugin":"scenes-composer","version":"1.0.0"}`
+
+	verifier, err := servicejsonkeys.NewAPIKeyVerifier(
+		servicejsonkeystest.APIKeys{key}, servicejsonkeys.APIKeyPurposePublishNarrativeEnginePlugin,
+	)
+	require.NoError(t, err)
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/plugin/version", strings.NewReader(body))
+	if signed {
+		token := key.Sign(t, servicejsonkeystest.TypRequestToken, key.RequestClaims([]byte(body)))
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	var handed *http.Request
+
+	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { handed = r })
+	gate := servicejsonkeys.NewAPIKeyGate(
+		verifier, servicejsonkeys.APIKeyGateConfig{TokenOptional: true}, configtest.Logger,
+	)
+
+	middleware.ClientIPFromRemoteAddr(gate(next)).ServeHTTP(httptest.NewRecorder(), request)
+	require.NotNil(t, handed, "the gate refused the request")
+
+	return handed
+}
+
+func TestAPIKeyKey(t *testing.T) {
+	t.Parallel()
+
+	key := servicejsonkeystest.NewAPIKey(t, servicejsonkeys.APIKeyPurposePublishNarrativeEnginePlugin)
+
+	testCases := []struct {
+		name string
+
+		signed bool
+
+		// expect returns the key the request the gate handed on counts under.
+		expect func(handed *http.Request) (string, error)
+	}{
+		{
+			name: "Success",
+
+			signed: true,
+
+			expect: func(*http.Request) (string, error) { return "apikey:" + key.ID, nil },
+		},
+		{
+			// A request the gate admitted without a key counts as its visitor.
+			name: "Success/NoToken",
+
+			expect: httpf.VisitorKey,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			handed := handedByAPIKeyGate(t, key, testCase.signed)
+
+			expect, err := testCase.expect(handed)
+			require.NoError(t, err)
+
+			got, err := servicejsonkeys.APIKeyKey(handed)
+			require.NoError(t, err)
+			require.Equal(t, expect, got)
+		})
+	}
+}
+
+func TestSignedByAPIKey(t *testing.T) {
+	t.Parallel()
+
+	key := servicejsonkeystest.NewAPIKey(t, servicejsonkeys.APIKeyPurposePublishNarrativeEnginePlugin)
+
+	testCases := []struct {
+		name string
+
+		signed bool
+	}{
+		{
+			name: "Success",
+
+			signed: true,
+		},
+		{
+			// A gate with TokenOptional admits the request without a key.
+			name: "Success/NoToken",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			handed := handedByAPIKeyGate(t, key, testCase.signed)
+
+			require.Equal(t, testCase.signed, servicejsonkeys.SignedByAPIKey(handed))
 		})
 	}
 }

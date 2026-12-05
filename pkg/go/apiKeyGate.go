@@ -93,6 +93,27 @@ func RequestAPIKey(ctx context.Context) (string, bool) {
 	return keyID, ok
 }
 
+// APIKeyKey keys a rate limit by the API key that authenticated the request, else by the visitor
+// IP, for golib's httpf.Limits.By. Mount the limit after the gate of [NewAPIKeyGate], so a request
+// the gate refuses spends nothing of a key's budget.
+func APIKeyKey(r *http.Request) (string, error) {
+	keyID, signed := RequestAPIKey(r.Context())
+	if !signed {
+		return httpf.VisitorKey(r)
+	}
+
+	return "apikey:" + keyID, nil
+}
+
+// SignedByAPIKey reports whether an API key authenticated the request, as [RequestAPIKey] reports
+// for its context. With chi's middleware.Maybe, it mounts a limit on those requests alone, so the
+// ones a gate with TokenOptional admits without a key pass uncounted.
+func SignedByAPIKey(r *http.Request) bool {
+	_, signed := RequestAPIKey(r.Context())
+
+	return signed
+}
+
 // refuseAPIKey answers a request the gate refuses, through [httpf.HandleError], which logs err.
 //
 // A refused token answers 401 with the WWW-Authenticate challenge RFC 9110 §15.5.2 requires. The
