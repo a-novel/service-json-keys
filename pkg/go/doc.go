@@ -44,5 +44,10 @@
 //	gate := servicejsonkeys.NewAPIKeyGate(verifier, servicejsonkeys.APIKeyGateConfig{}, logger)
 //	router.With(gate).Post("/v1/plugin/version", handler)
 //
+// A rate limit mounted after the gate counts per key with [APIKeyKey], for golib's httpf.Limits.By:
+//
+//	perKey := limits.By(rate, servicejsonkeys.APIKeyKey)
+//	router.With(gate, perKey).Post("/v1/plugin/version", handler)
+//
 // Package servicejsonkeystest makes API keys for the tests of a consumer.
 package servicejsonkeys
