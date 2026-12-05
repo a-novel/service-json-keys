@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/a-novel/service-json-keys/v2/internal/config/configtest"
 	servicejsonkeys "github.com/a-novel/service-json-keys/v2/pkg/go"
+	"github.com/a-novel/service-json-keys/v2/pkg/go/internal/tokens"
 	"github.com/a-novel/service-json-keys/v2/pkg/go/servicejsonkeystest"
 )
 
@@ -225,33 +229,243 @@ func TestNewAPIKeyGate(t *testing.T) {
 	}
 }
 
+func TestNewAPIKeyHandler(t *testing.T) {
+	t.Parallel()
+
+	const (
+		purpose = servicejsonkeys.APIKeyPurposePublishNarrativeEnginePlugin
+		// permission is the permission of the route under test.
+		permission = "narrative:plugin:publish"
+		// otherPermission is another permission the purpose grants.
+		otherPermission = "narrative:plugin:translate"
+		body            = `{"plugin":"scenes-composer","version":"1.0.0"}`
+		// keyHeader and issuedAtHeader are where the test handler writes what the gate authenticated.
+		keyHeader      = "X-Test-Key"
+		issuedAtHeader = "X-Test-Issued-At"
+	)
+
+	permissions := servicejsonkeys.APIKeyPermissions{APIKeys: map[string]servicejsonkeys.APIKeyGrant{
+		purpose:         {Permissions: []string{permission, otherPermission}},
+		"read-registry": {Permissions: []string{"narrative:plugin:read"}},
+	}}
+
+	key := servicejsonkeystest.NewAPIKey(t, purpose)
+	// reader is a key of a purpose the section lists, without the permission of the route.
+	reader := servicejsonkeystest.NewAPIKey(t, "read-registry")
+	// outsider is a key of a purpose the section omits.
+	outsider := servicejsonkeystest.NewAPIKey(t, "unlisted-purpose")
+
+	// The token was signed a minute ago, so the handler reads its own "iat", not the time it runs.
+	issuedAt := time.Now().Add(-time.Minute).Unix()
+
+	// sign returns a request token of signer for the body, scoped to scope unless it is empty.
+	sign := func(signer *servicejsonkeystest.APIKey, scope string) string {
+		claims := signer.RequestClaims([]byte(body))
+		claims["iat"] = issuedAt
+		claims["exp"] = issuedAt + int64(servicejsonkeys.APIKeyRequestLifetime.Seconds())
+
+		if scope != "" {
+			claims["scope"] = scope
+		}
+
+		return "Bearer " + signer.Sign(t, servicejsonkeystest.TypRequestToken, claims)
+	}
+
+	testCases := []struct {
+		name string
+
+		config        servicejsonkeys.APIKeyGateConfig
+		authorization string
+		// routePermissions are the permissions the route is mounted with.
+		routePermissions []string
+
+		expectStatus int
+		// expectChallenge is the WWW-Authenticate challenge of a refusal.
+		expectChallenge string
+		// expectKey is the ID of the key the handler finds in its context.
+		expectKey string
+	}{
+		{
+			name: "Success",
+
+			authorization:    sign(key, permission),
+			routePermissions: []string{permission},
+
+			expectStatus: http.StatusOK,
+			expectKey:    key.ID,
+		},
+		{
+			// A route that takes several permissions admits a token scoped to any of them.
+			name: "Success/OneOfTheRoutePermissions",
+
+			authorization:    sign(key, permission),
+			routePermissions: []string{"narrative:plugin:read", permission},
+
+			expectStatus: http.StatusOK,
+			expectKey:    key.ID,
+		},
+		{
+			// A local stack whose callers hold no key lets them in, unauthenticated.
+			name: "Success/TokenOptional",
+
+			config:           servicejsonkeys.APIKeyGateConfig{TokenOptional: true},
+			routePermissions: []string{permission},
+
+			expectStatus: http.StatusOK,
+		},
+		{
+			name: "Error/NoToken",
+
+			routePermissions: []string{permission},
+
+			expectStatus:    http.StatusUnauthorized,
+			expectChallenge: "Bearer",
+		},
+		{
+			// The token is signed for another route, whose permission the purpose grants too.
+			name: "Error/OtherScope",
+
+			authorization:    sign(key, otherPermission),
+			routePermissions: []string{permission},
+
+			expectStatus:    http.StatusUnauthorized,
+			expectChallenge: "Bearer",
+		},
+		{
+			name: "Error/NoScope",
+
+			authorization:    sign(key, ""),
+			routePermissions: []string{permission},
+
+			expectStatus:    http.StatusUnauthorized,
+			expectChallenge: "Bearer",
+		},
+		{
+			name: "Error/RouteWithoutPermission",
+
+			authorization:    sign(key, permission),
+			routePermissions: nil,
+
+			expectStatus:    http.StatusUnauthorized,
+			expectChallenge: "Bearer",
+		},
+		{
+			// The key verifies, and its purpose does not grant the permission of the route.
+			name: "Error/PurposeLacksPermission",
+
+			authorization:    sign(reader, permission),
+			routePermissions: []string{permission},
+
+			expectStatus:    http.StatusForbidden,
+			expectChallenge: `Bearer error="insufficient_scope"`,
+		},
+		{
+			// A purpose the section omits authenticates nothing.
+			name: "Error/PurposeOutsideSection",
+
+			authorization:    sign(outsider, permission),
+			routePermissions: []string{permission},
+
+			expectStatus:    http.StatusUnauthorized,
+			expectChallenge: "Bearer",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			withAPIKey, err := servicejsonkeys.NewAPIKeyHandler(
+				servicejsonkeystest.APIKeys{key, reader, outsider}, permissions, testCase.config, configtest.Logger,
+			)
+			require.NoError(t, err)
+
+			// The handler writes the key that authenticated the request, and when its token was signed.
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				keyID, _ := servicejsonkeys.RequestAPIKey(r.Context())
+				w.Header().Set(keyHeader, keyID)
+
+				signedAt, signed := servicejsonkeys.RequestTokenIssuedAt(r.Context())
+				if signed {
+					w.Header().Set(issuedAtHeader, strconv.FormatInt(signedAt.Unix(), 10))
+				}
+
+				w.WriteHeader(http.StatusOK)
+			})
+
+			router := chi.NewRouter()
+			withAPIKey(router, testCase.routePermissions...).Post("/v1/plugin/version", next)
+
+			request := httptest.NewRequestWithContext(
+				t.Context(), http.MethodPost, "/v1/plugin/version", strings.NewReader(body),
+			)
+			if testCase.authorization != "" {
+				request.Header.Set("Authorization", testCase.authorization)
+			}
+
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, testCase.expectStatus, recorder.Code)
+			require.Equal(t, testCase.expectChallenge, recorder.Header().Get("WWW-Authenticate"))
+			require.Equal(t, testCase.expectKey, recorder.Header().Get(keyHeader))
+
+			if testCase.expectKey != "" {
+				require.Equal(t, strconv.FormatInt(issuedAt, 10), recorder.Header().Get(issuedAtHeader))
+			}
+
+			// Every refused token reads alike, so the answer never says which check failed.
+			if testCase.expectStatus == http.StatusUnauthorized {
+				require.Equal(t, http.StatusText(http.StatusUnauthorized)+"\n", recorder.Body.String())
+			}
+		})
+	}
+
+	t.Run("Error/NoPurpose", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := servicejsonkeys.NewAPIKeyHandler(
+			servicejsonkeystest.APIKeys{key}, servicejsonkeys.APIKeyPermissions{}, servicejsonkeys.APIKeyGateConfig{},
+			configtest.Logger,
+		)
+		require.ErrorIs(t, err, tokens.ErrPurposeRequired)
+	})
+}
+
 // handedByAPIKeyGate serves a request through a gate that knows key and admits a request without a
 // token, and returns the request the gate hands its handler. The request carries a token key signed
 // when signed is set, and the IP of its visitor either way.
 func handedByAPIKeyGate(t *testing.T, key *servicejsonkeystest.APIKey, signed bool) *http.Request {
 	t.Helper()
 
-	const body = `{"plugin":"scenes-composer","version":"1.0.0"}`
+	const (
+		body       = `{"plugin":"scenes-composer","version":"1.0.0"}`
+		permission = "narrative:plugin:publish"
+	)
 
-	verifier, err := servicejsonkeys.NewAPIKeyVerifier(
-		servicejsonkeystest.APIKeys{key}, servicejsonkeys.APIKeyPurposePublishNarrativeEnginePlugin,
+	permissions := servicejsonkeys.APIKeyPermissions{APIKeys: map[string]servicejsonkeys.APIKeyGrant{
+		key.Purpose: {Permissions: []string{permission}},
+	}}
+
+	withAPIKey, err := servicejsonkeys.NewAPIKeyHandler(
+		servicejsonkeystest.APIKeys{key}, permissions, servicejsonkeys.APIKeyGateConfig{TokenOptional: true},
+		configtest.Logger,
 	)
 	require.NoError(t, err)
 
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/plugin/version", strings.NewReader(body))
 	if signed {
-		token := key.Sign(t, servicejsonkeystest.TypRequestToken, key.RequestClaims([]byte(body)))
-		request.Header.Set("Authorization", "Bearer "+token)
+		claims := key.RequestClaims([]byte(body))
+		claims["scope"] = permission
+		request.Header.Set("Authorization", "Bearer "+key.Sign(t, servicejsonkeystest.TypRequestToken, claims))
 	}
 
 	var handed *http.Request
 
-	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { handed = r })
-	gate := servicejsonkeys.NewAPIKeyGate(
-		verifier, servicejsonkeys.APIKeyGateConfig{TokenOptional: true}, configtest.Logger,
-	)
+	router := chi.NewRouter()
+	withAPIKey(router, permission).Post("/v1/plugin/version", func(_ http.ResponseWriter, r *http.Request) { handed = r })
 
-	middleware.ClientIPFromRemoteAddr(gate(next)).ServeHTTP(httptest.NewRecorder(), request)
+	middleware.ClientIPFromRemoteAddr(router).ServeHTTP(httptest.NewRecorder(), request)
 	require.NotNil(t, handed, "the gate refused the request")
 
 	return handed

@@ -23,7 +23,10 @@ import (
 func TestAPIKeyRequestVerify(t *testing.T) {
 	t.Parallel()
 
-	const purpose = "test-purpose"
+	const (
+		purpose = "test-purpose"
+		scope   = "test:write"
+	)
 
 	errFoo := errors.New("foo")
 	body := []byte(`{"hello":"world"}`)
@@ -55,22 +58,45 @@ func TestAPIKeyRequestVerify(t *testing.T) {
 		body io.Reader
 		// source serves the keys, those of the test when nil.
 		source tokens.APIKeySource
+		// purposes are those the verifier serves, the purpose of the test when nil.
+		purposes []string
 
 		expect    *tokens.APIKeyRequest
 		expectErr error
 	}{
 		{
 			name:  "Success",
-			token: sign(key, nil),
+			token: sign(key, map[string]any{"iat": now, "exp": now + 300, "scope": scope}),
 
-			expect: &tokens.APIKeyRequest{KeyID: key.ID, Body: body},
+			expect: &tokens.APIKeyRequest{
+				KeyID: key.ID, Purpose: purpose, Scope: scope, IssuedAt: time.Unix(now, 0), Body: body,
+			},
 		},
 		{
 			// The owner's clock runs ahead of the verifier's, within the leeway.
 			name:  "Success/SignedAhead",
-			token: sign(key, map[string]any{"iat": now + 20, "exp": now + 320}),
+			token: sign(key, map[string]any{"iat": now + 20, "exp": now + 320, "scope": scope}),
 
-			expect: &tokens.APIKeyRequest{KeyID: key.ID, Body: body},
+			expect: &tokens.APIKeyRequest{
+				KeyID: key.ID, Purpose: purpose, Scope: scope, IssuedAt: time.Unix(now+20, 0), Body: body,
+			},
+		},
+		{
+			// The verifier returns the scope, and leaves checking it to its caller.
+			name:  "Success/NoScope",
+			token: sign(key, map[string]any{"iat": now, "exp": now + 300}),
+
+			expect: &tokens.APIKeyRequest{KeyID: key.ID, Purpose: purpose, IssuedAt: time.Unix(now, 0), Body: body},
+		},
+		{
+			// A verifier of several purposes authenticates the keys of each.
+			name:     "Success/OneOfThePurposes",
+			token:    sign(foreign, map[string]any{"iat": now, "exp": now + 300}),
+			purposes: []string{purpose, "other-purpose"},
+
+			expect: &tokens.APIKeyRequest{
+				KeyID: foreign.ID, Purpose: "other-purpose", IssuedAt: time.Unix(now, 0), Body: body,
+			},
 		},
 		{
 			name:  "Error/Malformed",
@@ -119,6 +145,14 @@ func TestAPIKeyRequestVerify(t *testing.T) {
 		{
 			name:  "Error/OtherPurpose",
 			token: sign(key, map[string]any{"aud": "other-purpose"}),
+
+			expectErr: jwt.ErrTokenRejected,
+		},
+		{
+			// A token names the purpose of its own key, even where the verifier serves another one.
+			name:     "Error/OtherPurposeOfTheVerifier",
+			token:    sign(foreign, map[string]any{"aud": purpose}),
+			purposes: []string{purpose, "other-purpose"},
 
 			expectErr: jwt.ErrTokenRejected,
 		},
@@ -250,7 +284,12 @@ func TestAPIKeyRequestVerify(t *testing.T) {
 				requestBody = bytes.NewReader(body)
 			}
 
-			keys, err := tokens.NewAPIKeys(source, purpose)
+			purposes := testCase.purposes
+			if purposes == nil {
+				purposes = []string{purpose}
+			}
+
+			keys, err := tokens.NewAPIKeys(source, purposes...)
 			require.NoError(t, err)
 
 			request, err := tokens.NewAPIKeyRequestVerify(keys).Exec(t.Context(), &tokens.APIKeyRequestVerifyRequest{

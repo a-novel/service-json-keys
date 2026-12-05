@@ -35,12 +35,25 @@ type APIKeyRequestVerifyRequest struct {
 type APIKeyRequest struct {
 	// KeyID is the ID of the API key that signed the request token.
 	KeyID string
+	// Purpose is the purpose of that key, which the token names in "aud".
+	Purpose string
+	// Scope is the one permission the request uses, from the token's "scope". RFC 8693 §4.2 allows a
+	// space-separated list, and a request token names one permission, so a gate compares the whole
+	// value.
+	Scope string
+	// IssuedAt is when the owner signed the request token, its "iat" claim. It counts whole seconds.
+	IssuedAt time.Time
 	// Body is the body the request token was signed for.
 	Body []byte
 }
 
-// apiKeyRequestClaims are the claims a request token adds to the registered ones.
+// apiKeyRequestClaims are the claims of a request token that [APIKeyRequestVerify.Exec] checks
+// itself or returns.
 type apiKeyRequestClaims struct {
+	// Iat is when the token was signed, in seconds since the Unix epoch.
+	Iat int64 `json:"iat"`
+	// Scope is the one permission the request uses.
+	Scope string `json:"scope"`
 	// BodySHA256 is the SHA-256 of the body of the request, in lowercase hexadecimal.
 	BodySHA256 string `json:"bodySHA256"` //nolint:tagliatelle // The token names the claim.
 }
@@ -50,7 +63,8 @@ type apiKeyRequestClaims struct {
 // SHA-256 of the body. Only a key that is still active authenticates.
 //
 // A request token can be replayed until it expires, with the body it was signed for alone. The
-// verifier keeps no token, so the request a key authenticates must be safe to repeat.
+// verifier keeps no token, so a write unsafe to repeat refuses a token signed no later than the one
+// that last made it, by [APIKeyRequest.IssuedAt].
 type APIKeyRequestVerify struct {
 	keys  *APIKeys
 	token apiKeyToken
@@ -90,5 +104,11 @@ func (service *APIKeyRequestVerify) Exec(
 		))
 	}
 
-	return &APIKeyRequest{KeyID: key.ID, Body: body}, nil
+	return &APIKeyRequest{
+		KeyID:    key.ID,
+		Purpose:  key.Purpose,
+		Scope:    claims.Scope,
+		IssuedAt: time.Unix(claims.Iat, 0),
+		Body:     body,
+	}, nil
 }

@@ -36,8 +36,8 @@ var ErrTokenRejected = jwt.ErrTokenRejected
 type (
 	// VerifyRequestTokenRequest holds the parameters for an [APIKeyVerifier.VerifyRequestToken] call.
 	VerifyRequestTokenRequest = tokens.APIKeyRequestVerifyRequest
-	// APIKeyRequest is a request an API key authenticated: the ID of the key, and the body its token
-	// was signed for.
+	// APIKeyRequest is a request an API key authenticated: the ID and the purpose of the key, the
+	// scope and the issue time of its token, and the body that token was signed for.
 	APIKeyRequest = tokens.APIKeyRequest
 	// VerifyProofRequest holds the parameters for an [APIKeyVerifier.VerifyProof] call.
 	VerifyProofRequest = tokens.APIKeyProofVerifyRequest
@@ -59,10 +59,11 @@ type APIKeyReader interface {
 type APIKeyVerifier interface {
 	// VerifyRequestToken authenticates a request by its request token, of type "JWT": signed by an
 	// active key, carrying "iat" and an "exp" at most [APIKeyRequestLifetime] later, and the SHA-256
-	// of the body in "bodySHA256". It reads the body once the rest holds, and returns it.
+	// of the body in "bodySHA256". It reads the body once the rest holds, and returns it with the
+	// "scope" the token names, which the caller checks.
 	//
-	// A request token can be replayed until it expires, with the same body alone. The request a key
-	// authenticates must be safe to repeat.
+	// A request token can be replayed until it expires, with the same body alone. A write unsafe to
+	// repeat refuses a token signed no later than the one that last made it, by its IssuedAt.
 	VerifyRequestToken(ctx context.Context, req *VerifyRequestTokenRequest) (*APIKeyRequest, error)
 	// VerifyProof verifies a proof, of type "proof+jwt", and decodes its claims. A proof never
 	// expires, and one signed by a key deactivated since still verifies. The caller compares the

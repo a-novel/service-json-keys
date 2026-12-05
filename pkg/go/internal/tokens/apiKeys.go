@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,8 +34,8 @@ var (
 	ErrAPIKeySource = errors.New("read api key")
 	// errSignedAt reports a token signed at no acceptable time, or one that lives too long after it.
 	errSignedAt = errors.New("invalid issue date")
-	// ErrPurposeRequired is returned by [NewAPIKeys] without a purpose, which would let a key made
-	// for anything verify.
+	// ErrPurposeRequired is returned by [NewAPIKeys] without a purpose, or with an empty one, which
+	// would let a key made for anything verify.
 	ErrPurposeRequired = errors.New("api key purpose required")
 )
 
@@ -60,11 +61,11 @@ type APIKeySource interface {
 	SelectKey(ctx context.Context, id string) (*APIKey, error)
 }
 
-// An APIKeys verifies tokens with the API keys of one purpose. It reads the key a token names from
+// An APIKeys verifies tokens with the API keys of its purposes. It reads the key a token names from
 // its source, and keeps it for [APIKeyCacheDuration]. Build one with [NewAPIKeys].
 type APIKeys struct {
-	source  APIKeySource
-	purpose string
+	source   APIKeySource
+	purposes []string
 
 	lock  sync.Mutex
 	cache map[string]*cachedAPIKey
@@ -84,29 +85,34 @@ type apiKeyToken struct {
 	typ jwa.Typ
 	// deactivated is whether a key deactivated since still verifies the token.
 	deactivated bool
-	// checker checks the claims of the token before they are decoded.
-	checker *jwp.ClaimsChecker
+	// checkers check the claims of the token before they are decoded, one for each purpose: the
+	// token names the purpose of the key that signed it.
+	checkers map[string]*jwp.ClaimsChecker
 }
 
-// NewAPIKeys returns an APIKeys for the keys source holds for purpose.
-func NewAPIKeys(source APIKeySource, purpose string) (*APIKeys, error) {
-	if purpose == "" {
+// NewAPIKeys returns an APIKeys for the keys source holds for purposes.
+func NewAPIKeys(source APIKeySource, purposes ...string) (*APIKeys, error) {
+	if len(purposes) == 0 || slices.Contains(purposes, "") {
 		return nil, ErrPurposeRequired
 	}
 
-	return &APIKeys{source: source, purpose: purpose, cache: make(map[string]*cachedAPIKey)}, nil
+	return &APIKeys{source: source, purposes: purposes, cache: make(map[string]*cachedAPIKey)}, nil
 }
 
-// newToken returns a kind of token the keys sign for their purpose. A positive lifetime makes the
+// newToken returns a kind of token the keys sign for their purposes. A positive lifetime makes the
 // token expire, that long after it was signed at most.
 func (keys *APIKeys) newToken(typ jwa.Typ, deactivated bool, lifetime time.Duration) apiKeyToken {
-	checker := jwp.NewClaimsChecker(&jwp.ClaimsCheckerConfig{Checks: []jwp.ClaimsCheck{
-		jwp.NewClaimsCheckTarget(jwt.TargetConfig{Audience: jwa.Audience{keys.purpose}}),
-		jwp.NewClaimsCheckTimestamp(APIKeyLeeway, lifetime > 0),
-		apiKeyIssueCheck{lifetime: lifetime},
-	}})
+	checkers := make(map[string]*jwp.ClaimsChecker, len(keys.purposes))
 
-	return apiKeyToken{typ: typ, deactivated: deactivated, checker: checker}
+	for _, purpose := range keys.purposes {
+		checkers[purpose] = jwp.NewClaimsChecker(&jwp.ClaimsCheckerConfig{Checks: []jwp.ClaimsCheck{
+			jwp.NewClaimsCheckTarget(jwt.TargetConfig{Audience: jwa.Audience{purpose}}),
+			jwp.NewClaimsCheckTimestamp(APIKeyLeeway, lifetime > 0),
+			apiKeyIssueCheck{lifetime: lifetime},
+		}})
+	}
+
+	return apiKeyToken{typ: typ, deactivated: deactivated, checkers: checkers}
 }
 
 // consume verifies token as one of kind, with the API key its header names, and decodes its claims
@@ -117,9 +123,13 @@ func (keys *APIKeys) newToken(typ jwa.Typ, deactivated bool, lifetime time.Durat
 func (keys *APIKeys) consume(ctx context.Context, kind apiKeyToken, token string, dst any) (*APIKey, error) {
 	plugin := &apiKeyPlugin{keys: keys, deactivated: kind.deactivated}
 	recipient := jwt.NewRecipient(jwt.RecipientConfig{
-		Plugins:      []jwt.RecipientPlugin{plugin},
-		Deserializer: kind.checker.Unmarshal,
-		Typ:          kind.typ,
+		Plugins: []jwt.RecipientPlugin{plugin},
+		// The claims decode once the plugin verified the signature and kept the key, whose purpose
+		// the token names in "aud".
+		Deserializer: func(raw []byte, dst any) error {
+			return kind.checkers[plugin.key.Purpose].Unmarshal(raw, dst)
+		},
+		Typ: kind.typ,
 	})
 
 	err := recipient.Consume(ctx, token, dst)
@@ -136,7 +146,7 @@ func (keys *APIKeys) consume(ctx context.Context, kind apiKeyToken, token string
 }
 
 // get returns the key of id, from the cache or from the source once the cached one is too old. The
-// key is one a verifier may use: made for the purpose, and not leaked.
+// key is one a verifier may use: made for one of the purposes, and not leaked.
 func (keys *APIKeys) get(ctx context.Context, id string) (*cachedAPIKey, error) {
 	if id == "" {
 		return nil, fmt.Errorf("%w: the token names no api key", jwt.ErrTokenRejected)
@@ -187,7 +197,7 @@ func (keys *APIKeys) accept(key *APIKey, id string) (*cachedAPIKey, error) {
 		return nil, fmt.Errorf("%w: the source answered with another key", ErrAPIKeySource)
 	}
 
-	if key.Purpose != keys.purpose {
+	if !slices.Contains(keys.purposes, key.Purpose) {
 		return nil, fmt.Errorf("%w: the api key is made for another purpose", jwt.ErrTokenRejected)
 	}
 
