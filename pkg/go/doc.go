@@ -40,8 +40,7 @@
 // request creates.
 //
 // A service lists what each purpose grants in its permissions file, in a section apiKeys next to
-// the roles of its users. [APIKeyPermissions] reads that section, as the authentication service's
-// Permissions reads the roles of the same file:
+// the roles of its users:
 //
 //	roles:
 //	  "auth:user":
@@ -53,11 +52,22 @@
 //	    permissions:
 //	      - "narrative:plugin:publish"
 //
-// [NewAPIKeyHandler] gates each route by a permission, as the authentication service's gate does
-// for users. A request token names in "scope" the permission of the route it calls, and passes
-// there alone:
+// [APIKeyPermissions] reads the section apiKeys, and the authentication service's Permissions the
+// roles. A strict decoder refuses in each type the section of the other, so a service reads the
+// file once, into one struct that inlines both:
 //
-//	withAPIKey, err := servicejsonkeys.NewAPIKeyHandler(c, permissions, servicejsonkeys.APIKeyGateConfig{}, logger)
+//	type Permissions struct {
+//		serviceauthentication.Permissions `yaml:",inline"`
+//		servicejsonkeys.APIKeyPermissions `yaml:",inline"`
+//	}
+//
+// [NewAPIKeyHandler] gates each route by a permission, as the authentication service's gate does
+// for users. A request token names in "scope" the permission it uses, and passes on the routes of
+// that permission alone:
+//
+//	withAPIKey, err := servicejsonkeys.NewAPIKeyHandler(
+//		c, permissions.APIKeyPermissions, servicejsonkeys.APIKeyGateConfig{}, logger,
+//	)
 //	if err != nil { ... }
 //	withAPIKey(router, "narrative:plugin:publish").Post("/v1/plugin/version", handler)
 //

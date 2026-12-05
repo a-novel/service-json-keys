@@ -58,8 +58,9 @@ type APIKeyGrant struct {
 	Permissions []string `json:"permissions" yaml:"permissions"`
 }
 
-// APIKeyPermissionsHandler returns a chi sub-router whose routes require one of permissions. A
-// route mounted without one admits no token.
+// APIKeyPermissionsHandler returns a chi sub-router whose routes require one of permissions. It
+// panics without one, as chi does on its own wiring mistakes: a route no token passes fails the
+// service at startup.
 type APIKeyPermissionsHandler func(r chi.Router, permissions ...string) chi.Router
 
 // apiKeyContextKey is the context key of the request an API key authenticated.
@@ -68,12 +69,13 @@ type apiKeyContextKey struct{}
 // NewAPIKeyHandler returns the gate of the routes API keys call, for every purpose of permissions,
 // reading the keys through reader and logging each refusal through logger. A request token, sent as
 // a Bearer token (RFC 6750 §2.1), passes when its "scope" (RFC 8693 §4.2) names a permission of the
-// route that its key's purpose grants. A scope of another route answers 401, as any refused token
-// does, and a purpose that lacks the permission 403, as the user gate answers a role that lacks one.
+// route that its key's purpose grants. A scope that names no permission of the route answers 401,
+// as any refused token does, and a purpose that lacks the permission 403, as the user gate answers
+// a role that lacks one.
 //
 // The gate fails closed unless config says otherwise, and holds the body in memory, so mount it
-// under a body limit, as every route of httpf.NewMux is. It refuses a section without a purpose, or
-// with an empty one.
+// under a body limit, as every route of httpf.NewMux is. It refuses a section that lists no
+// purpose, or the empty purpose.
 func NewAPIKeyHandler(
 	reader APIKeyReader, permissions APIKeyPermissions, config APIKeyGateConfig, logger logging.Log,
 ) (APIKeyPermissionsHandler, error) {
@@ -85,6 +87,10 @@ func NewAPIKeyHandler(
 	gate := apiKeyGate{verify: tokens.NewAPIKeyRequestVerify(keys).Exec, config: config, logger: logger}
 
 	return func(r chi.Router, routePermissions ...string) chi.Router {
+		if len(routePermissions) == 0 {
+			panic("servicejsonkeys: a route gated by API keys requires a permission")
+		}
+
 		return r.With(gate.middleware(func(request *APIKeyRequest) error {
 			return permissions.authorize(request, routePermissions)
 		}))
@@ -151,7 +157,7 @@ func SignedByAPIKey(r *http.Request) bool {
 // grants.
 func (permissions APIKeyPermissions) authorize(request *APIKeyRequest, routePermissions []string) error {
 	if !slices.Contains(routePermissions, request.Scope) {
-		return fmt.Errorf("%w: the request token is scoped to %q, not to the route", ErrTokenRejected, request.Scope)
+		return fmt.Errorf("%w: the route does not require the scope %q", ErrTokenRejected, request.Scope)
 	}
 
 	if !slices.Contains(permissions.APIKeys[request.Purpose].Permissions, request.Scope) {

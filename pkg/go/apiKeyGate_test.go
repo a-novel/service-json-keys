@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -322,7 +323,7 @@ func TestNewAPIKeyHandler(t *testing.T) {
 			expectChallenge: "Bearer",
 		},
 		{
-			// The token is signed for another route, whose permission the purpose grants too.
+			// The token is scoped to another permission, which the purpose grants too.
 			name: "Error/OtherScope",
 
 			authorization:    sign(key, otherPermission),
@@ -336,15 +337,6 @@ func TestNewAPIKeyHandler(t *testing.T) {
 
 			authorization:    sign(key, ""),
 			routePermissions: []string{permission},
-
-			expectStatus:    http.StatusUnauthorized,
-			expectChallenge: "Bearer",
-		},
-		{
-			name: "Error/RouteWithoutPermission",
-
-			authorization:    sign(key, permission),
-			routePermissions: nil,
 
 			expectStatus:    http.StatusUnauthorized,
 			expectChallenge: "Bearer",
@@ -429,6 +421,80 @@ func TestNewAPIKeyHandler(t *testing.T) {
 			configtest.Logger,
 		)
 		require.ErrorIs(t, err, tokens.ErrPurposeRequired)
+	})
+
+	// A route no token passes is a wiring mistake, which fails at registration.
+	t.Run("Error/RouteWithoutPermission", func(t *testing.T) {
+		t.Parallel()
+
+		withAPIKey, err := servicejsonkeys.NewAPIKeyHandler(
+			servicejsonkeystest.APIKeys{key}, permissions, servicejsonkeys.APIKeyGateConfig{}, configtest.Logger,
+		)
+		require.NoError(t, err)
+
+		require.Panics(t, func() { withAPIKey(chi.NewRouter()) })
+	})
+}
+
+func TestAPIKeyPermissions(t *testing.T) {
+	t.Parallel()
+
+	// file is the permissions file the package docs show.
+	file := []byte(`roles:
+  "auth:user":
+    priority: 1
+    permissions:
+      - "narrative:plugin:read"
+apiKeys:
+  "publish-narrative-engine-plugin":
+    permissions:
+      - "narrative:plugin:publish"
+`)
+
+	// Role and UserPermissions read the roles as the authentication service does. This module
+	// cannot import that service, which depends on it.
+	type Role struct {
+		Inherits    []string `yaml:"inherits"`
+		Permissions []string `yaml:"permissions"`
+		Priority    int      `yaml:"priority"`
+	}
+
+	type UserPermissions struct {
+		Roles map[string]Role `yaml:"roles"`
+	}
+
+	// Permissions is the struct the package docs show, which reads the file once.
+	type Permissions struct {
+		UserPermissions                   `yaml:",inline"`
+		servicejsonkeys.APIKeyPermissions `yaml:",inline"`
+	}
+
+	// decode decodes the file as strictly as the engine does.
+	decode := func(dst any) error {
+		return yaml.UnmarshalWithOptions(file, dst, yaml.DisallowUnknownField())
+	}
+
+	t.Run("Success", func(t *testing.T) {
+		t.Parallel()
+
+		var permissions Permissions
+		require.NoError(t, decode(&permissions))
+		require.Equal(t, Permissions{
+			Roles: map[string]Role{
+				"auth:user": {Priority: 1, Permissions: []string{"narrative:plugin:read"}},
+			},
+			APIKeys: map[string]servicejsonkeys.APIKeyGrant{
+				"publish-narrative-engine-plugin": {Permissions: []string{"narrative:plugin:publish"}},
+			},
+		}, permissions)
+	})
+
+	// Alone, the section refuses the roles beside it.
+	t.Run("Error/SectionAlone", func(t *testing.T) {
+		t.Parallel()
+
+		var permissions servicejsonkeys.APIKeyPermissions
+		require.ErrorContains(t, decode(&permissions), `unknown field "roles"`)
 	})
 }
 
