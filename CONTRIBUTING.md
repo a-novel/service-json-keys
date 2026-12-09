@@ -1,6 +1,32 @@
 # Contributing to service-json-keys
 
-This document covers what is specific to the JSON Keys service. Read the [README](./README.md) first for what the service does. The [developer guide](https://a-novel-kit.github.io/stack/) sets up the platform, and the [taxonomy](https://github.com/a-novel/.github/blob/master/docs/taxonomy.md#inside-a-service-layers-and-contracts) explains the layers every service shares.
+JSON Keys holds the private **signing keys** of A-Novel services and signs their tokens on their behalf, so key material never leaves the server. A caller signs under a named **usage**, such as `auth`, which sets the algorithm, the rotation schedule and the token claims. Consumers fetch the public keys and verify tokens locally, with no call per token.
+
+It also serves the public keys of the platform's **API keys**. An API key's holder keeps its private key and signs with it, and anyone can verify what it signed against the public key this service serves.
+
+Other services sign tokens and read keys through the private gRPC API. The public REST API serves the public keys and a health check to anyone verifying tokens.
+
+This document covers what is specific to the JSON Keys service. The [README](./README.md) covers deploying and calling it. The [developer guide](https://a-novel-kit.github.io/stack/) sets up the platform, and [Services](https://a-novel-kit.github.io/stack/architecture/services) explains the layers every service shares.
+
+---
+
+## Shared practices
+
+The service follows the practices every A-Novel service shares. Read the page for the part you change:
+
+| You change                         | Read                                                                         |
+| ---------------------------------- | ---------------------------------------------------------------------------- |
+| Go code in any layer               | [Go services](https://a-novel-kit.github.io/stack/practices/go-services)     |
+| Go tests                           | [Go testing](https://a-novel-kit.github.io/stack/practices/go-testing)       |
+| A DAO query                        | [SQL](https://a-novel-kit.github.io/stack/practices/sql)                     |
+| A migration                        | [Migrations](https://a-novel-kit.github.io/stack/practices/migrations)       |
+| `openapi.yaml`                     | [REST API](https://a-novel-kit.github.io/stack/practices/rest-api)           |
+| A `.proto` file                    | [Protobuf](https://a-novel-kit.github.io/stack/practices/proto)              |
+| `pkg/js`                           | [JavaScript client](https://a-novel-kit.github.io/stack/practices/js-client) |
+| A Dockerfile or the database image | [Containers](https://a-novel-kit.github.io/stack/practices/containers)       |
+| A compose file in `builds/`        | [Compose](https://a-novel-kit.github.io/stack/practices/compose)             |
+
+A change reaches `master` through a [pull request](https://a-novel-kit.github.io/stack/process/pull-requests).
 
 ---
 
@@ -88,7 +114,7 @@ Each usage has at most one **main** key, the latest by `created_at`, and any num
 | `expires_at`                    | Hard expiry; the key leaves the active view at this point.        |
 | `deleted_at`, `deleted_comment` | Early revocation, after a compromise for example. Null otherwise. |
 
-Reads go through the `active_keys` view, which excludes expired and revoked rows on every query. A key stops being served the moment its `expires_at` or `deleted_at` passes.
+Every write goes to the `keys` table, and every read goes through the `active_keys` view, which excludes expired and revoked rows on every query. A key stops being served the moment its `expires_at` or `deleted_at` passes. Expired and revoked keys stay in `keys`, so the `keys (usage, expires_at)` index lets a search range-scan the live keys of its usage instead of every key the usage ever had.
 
 A cached key outlives its revocation. The gRPC server signs with it, and verifiers accept it, until their cache refreshes: up to `key.cache` later, or `key.staleIfError` past that while the database is unreachable. Restart the gRPC server and the verifying services to drop a compromised key at once. A revoked main key leaves the usage signing with its newest legacy key, so run the rotation job to give it a new one.
 
@@ -97,6 +123,8 @@ A cached key outlives its revocation. The gRPC server signs with it, and verifie
 Each top-level key of [`internal/config/jwkconfig/jwks.config.yaml`](./internal/config/jwkconfig/jwks.config.yaml) is a usage. [`jwkconfig.Usage`](./internal/config/jwkconfig/jwks.config.go) documents every field. A usage signs with Ed25519 (or its legacy label EdDSA), ES256/384/512, RS256/384/512, PS256/384/512 or ML-DSA-44/65/87.
 
 To add a usage, add it to that file. The Go client embeds the same file, so consumers get the usage by upgrading to a client release that has it. Add a `KeyUsage` constant to [`pkg/go/claims.go`](./pkg/go/claims.go) when consumers need to name it.
+
+The `usage` examples in [`openapi.yaml`](./openapi.yaml) name the usages of that file, `auth` and `auth-refresh`. A usage is a signing configuration of this service, not a JWK `use` value such as `sig`. `/v2/jwks` answers an empty list for a usage it does not know.
 
 ### Key rotation
 
@@ -120,6 +148,8 @@ To add a purpose, add its setting to [`internal/config/env/env.go`](./internal/c
 | REST (`cmd/rest`) | Public, unauthenticated        | `/v2/ping`, `/v2/healthcheck`, `/v2/jwks`, `/v2/jwk`, `/v2/api-key` | [`openapi.yaml`](./openapi.yaml)                                                           |
 
 Only [`cmd/grpc/main.go`](./cmd/grpc/main.go) loads the master key and registers the signing handler, so the REST server can neither sign nor decrypt a private key.
+
+The REST routes that serve public keys answer with a strong `ETag`, the SHA-256 of the body, and `Cache-Control: no-cache`. A cache may store the keys but revalidates them on every use, so a rotated or revoked key shows on the next read. A rotated key signs as soon as the signer's cache takes it. A verifier that meets its unknown `kid` refetches the set, and a stored copy served without revalidation would then fail that verification. [`internal/handlers/common.go`](./internal/handlers/common.go) holds the rule.
 
 ---
 
