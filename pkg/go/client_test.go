@@ -54,56 +54,6 @@ func TestClient(t *testing.T) {
 		}, internalDependencies)
 	})
 
-	t.Run("Success/PropagatesTraceContext", func(t *testing.T) {
-		t.Parallel()
-
-		// golib's otel.Init installs this propagator in every service; the default one sends nothing.
-		otel.SetTextMapPropagator(propagation.TraceContext{})
-
-		received := make(chan []string, 1)
-		server := grpc.NewServer(grpc.UnaryInterceptor(func(
-			ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
-		) (any, error) {
-			md, _ := metadata.FromIncomingContext(ctx)
-			received <- md.Get("traceparent")
-
-			return handler(ctx, req)
-		}))
-		grpcf.RegisterHealth(t.Context(), server)
-
-		listener := bufconn.Listen(1 << 16)
-		go func() { _ = server.Serve(listener) }()
-
-		defer server.Stop()
-
-		client, err := servicejsonkeys.NewClient(
-			"passthrough:///bufconn",
-			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-				return listener.DialContext(ctx)
-			}),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
-		require.NoError(t, err)
-
-		defer client.Close()
-
-		callerConfig := trace.SpanContextConfig{
-			TraceID:    trace.TraceID{1},
-			SpanID:     trace.SpanID{1},
-			TraceFlags: trace.FlagsSampled,
-		}
-		caller := trace.NewSpanContext(callerConfig)
-
-		_, err = client.UnaryEcho(
-			trace.ContextWithSpanContext(t.Context(), caller), &golibproto.UnaryEchoRequest{},
-		)
-		require.NoError(t, err)
-
-		traceparent := <-received
-		require.Len(t, traceparent, 1)
-		require.Contains(t, traceparent[0], caller.TraceID().String())
-	})
-
 	t.Run("Success/RemoteCalls", func(t *testing.T) {
 		t.Parallel()
 
@@ -144,4 +94,53 @@ func TestClient(t *testing.T) {
 		_, err = client.APIKeyGet(t.Context(), &servicejsonkeys.APIKeyGetRequest{Id: "unknown"})
 		require.Equal(t, codes.NotFound, status.Code(err))
 	})
+}
+
+//nolint:paralleltest // Replaces the process-wide text map propagator.
+func TestClientTracePropagation(t *testing.T) {
+	// golib's otel.Init installs this propagator in every service; the default one sends nothing.
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+
+	received := make(chan []string, 1)
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(
+		ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler,
+	) (any, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		received <- md.Get("traceparent")
+
+		return handler(ctx, req)
+	}))
+	grpcf.RegisterHealth(t.Context(), server)
+
+	listener := bufconn.Listen(1 << 16)
+	go func() { _ = server.Serve(listener) }()
+
+	defer server.Stop()
+
+	client, err := servicejsonkeys.NewClient(
+		"passthrough:///bufconn",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+
+	defer client.Close()
+
+	callerConfig := trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1},
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	}
+	caller := trace.NewSpanContext(callerConfig)
+
+	_, err = client.UnaryEcho(
+		trace.ContextWithSpanContext(t.Context(), caller), &golibproto.UnaryEchoRequest{},
+	)
+	require.NoError(t, err)
+
+	traceparent := <-received
+	require.Len(t, traceparent, 1)
+	require.Contains(t, traceparent[0], caller.TraceID().String())
 }
