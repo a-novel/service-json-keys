@@ -1,6 +1,6 @@
 module github.com/a-novel/service-json-keys/v2
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/a-novel-kit/golib v0.68.0
